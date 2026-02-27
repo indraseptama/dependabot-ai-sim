@@ -11,7 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "axios": "^0.27.2",
+    "axios": "^1.13.6",
     "date-fns": "^2.30.0",
     "history": "^4.10.1",
     "react": "^19.2.0",
