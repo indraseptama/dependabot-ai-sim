@@ -1,0 +1,163 @@
+name: AI Dependency Upgrade
+
+on:
+  workflow_run:
+    workflows: ['CI']
+    types:
+      - completed
+
+# ┌──────────────────────────────────────────────────────────┐
+# │  AI_PROVIDER: which AI provider to use.                  │
+# │  Options: gemini | claude | openai | copilot             │
+# │                                                          │
+# │  Set the matching secret in your repo settings:          │
+# │    gemini  → GEMINI_API_KEY                              │
+# │    claude  → ANTHROPIC_API_KEY                           │
+# │    openai  → OPENAI_API_KEY                              │
+# │    copilot → uses GITHUB_TOKEN (built-in)                │
+# └──────────────────────────────────────────────────────────┘
+env:
+  AI_PROVIDER: gemini  # ← Change this to switch providers
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  ai-upgrade:
+    # Only run when CI failed on a Dependabot PR
+    if: >
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Dependabot branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install project dependencies
+        run: npm ci
+
+      - name: Install AI provider SDK
+        run: |
+          cd scripts
+
+          case "${{ env.AI_PROVIDER }}" in
+            gemini)
+              npm install @google/genai
+              ;;
+            claude)
+              npm install @anthropic-ai/sdk
+              ;;
+            openai|copilot)
+              npm install openai
+              ;;
+            *)
+              echo "Unknown provider: ${{ env.AI_PROVIDER }}"
+              exit 1
+              ;;
+          esac
+
+      - name: Download CI failure logs
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-failure-logs
+          path: ./ci-logs
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Identify changed packages from Dependabot
+        id: detect
+        run: |
+          # Get the diff between main and the Dependabot branch
+          git diff origin/main..HEAD -- package.json > /tmp/package-diff.txt
+          echo "diff_file=/tmp/package-diff.txt" >> $GITHUB_OUTPUT
+
+          # Extract the package name from the branch name
+          BRANCH="${{ github.event.workflow_run.head_branch }}"
+          # e.g. dependabot/npm_and_yarn/react-router-dom-6.22.0
+          PACKAGE_NAME=$(echo "$BRANCH" | sed 's|dependabot/npm_and_yarn/||' | sed 's|-[0-9].*||')
+          echo "package_name=$PACKAGE_NAME" >> $GITHUB_OUTPUT
+          echo "Detected package: $PACKAGE_NAME"
+
+      - name: Run AI upgrade script
+        id: ai
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AI_PROVIDER: ${{ env.AI_PROVIDER }}
+        run: |
+          node scripts/ai-upgrade.mjs \
+            --provider "${{ env.AI_PROVIDER }}" \
+            --package "${{ steps.detect.outputs.package_name }}" \
+            --diff-file "${{ steps.detect.outputs.diff_file }}" \
+            --build-log "./ci-logs/build-output.log" \
+            --test-log "./ci-logs/test-output.log"
+
+      - name: Check for AI changes
+        id: changes
+        run: |
+          if [[ -n $(git status --porcelain) ]]; then
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create branch and commit AI fixes
+        if: steps.changes.outputs.has_changes == 'true'
+        run: |
+          BRANCH_NAME="ai-upgrade/${{ steps.detect.outputs.package_name }}-$(date +%s)"
+          git config user.name "AI Upgrade Bot"
+          git config user.email "ai-bot@github-actions"
+          git checkout -b "$BRANCH_NAME"
+          git add -A
+          git commit -m "fix: AI-generated upgrade for ${{ steps.detect.outputs.package_name }}
+
+          Automatically generated code changes to resolve breaking changes
+          introduced by Dependabot PR.
+
+          Triggered by: ${{ github.event.workflow_run.head_branch }}
+          AI Provider: ${{ env.AI_PROVIDER }}"
+
+          git push origin "$BRANCH_NAME"
+          echo "branch_name=$BRANCH_NAME" >> $GITHUB_ENV
+
+      - name: Create Pull Request
+        if: steps.changes.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh pr create \
+            --title "fix: AI upgrade for ${{ steps.detect.outputs.package_name }}" \
+            --body "## 🤖 AI-Generated Upgrade PR
+
+          This PR was automatically generated by the AI Upgrade Bot to resolve
+          breaking changes introduced by the Dependabot dependency update.
+
+          ### Context
+          - **Triggered by**: Dependabot PR on branch \`${{ github.event.workflow_run.head_branch }}\`
+          - **Failed workflow run**: ${{ github.event.workflow_run.html_url }}
+          - **AI Provider**: \`${{ env.AI_PROVIDER }}\`
+
+          ### What changed
+          The AI agent analyzed the CI failure logs, identified the breaking changes,
+          and applied the necessary code migrations.
+
+          ---
+          *This PR was created automatically. Please review the changes carefully.*" \
+            --base "${{ github.event.workflow_run.head_branch }}" \
+            --head "${{ env.branch_name }}"
